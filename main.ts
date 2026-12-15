@@ -19,8 +19,48 @@ function esc(s) {
 }
 
 // Strings that are safe to embed verbatim in both JSON and CSV form:
-// no quote, backslash, comma, newline, or control characters.
-const UNSAFE_STR = /["\\,\n\r\u0000-\u001f]/;
+// no quote, backslash, comma, newline, or control characters. A lone
+// surrogate also disqualifies: JSON.stringify escapes it as \ud800
+// (a verbatim embed would be mangled to U+FFFD on UTF-8 write).
+// Valid surrogate pairs (emoji) stay on the fast path.
+const UNSAFE_STR = /["\\,\n\r\u0000-\u001f]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
+// Compact JSON for pathologically deep arrays, where JSON.stringify
+// itself overflows the stack. Only reached via the RangeError catch
+// in cell(), so common paths pay nothing. Same output as
+// JSON.stringify for JSON.parse-produced values (non-finite numbers
+// become null, strings escaped by JSON.stringify per string).
+function stringifyDeep(root) {
+  const out = [];
+  const stack = [{ v: root }];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (item.s !== undefined) { out.push(item.s); continue; }
+    const v = item.v;
+    if (v === null) out.push('null');
+    else if (typeof v === 'string') out.push(JSON.stringify(v));
+    else if (typeof v === 'number') out.push(Number.isFinite(v) ? String(v) : 'null');
+    else if (typeof v === 'boolean') out.push(v ? 'true' : 'false');
+    else if (Array.isArray(v)) {
+      stack.push({ s: ']' });
+      for (let i = v.length - 1; i >= 0; i--) {
+        stack.push({ v: v[i] });
+        if (i > 0) stack.push({ s: ',' });
+      }
+      stack.push({ s: '[' });
+    } else {
+      const keys = Object.keys(v);
+      stack.push({ s: '}' });
+      for (let i = keys.length - 1; i >= 0; i--) {
+        stack.push({ v: v[keys[i]] });
+        stack.push({ s: JSON.stringify(keys[i]) + ':' });
+        if (i > 0) stack.push({ s: ',' });
+      }
+      stack.push({ s: '{' });
+    }
+  }
+  return out.join('');
+}
 
 // Format one leaf value as an already-escaped CSV cell.
 function cell(v) {
@@ -42,7 +82,12 @@ function cell(v) {
       if (et === 'string') {
         allPrim = false;
         if (UNSAFE_STR.test(e)) { allStr = false; break; }
-      } else if (et === 'number' || et === 'boolean') {
+      } else if (et === 'boolean') {
+        allStr = false;
+      } else if (et === 'number') {
+        // Non-finite (1e999 parses to Infinity) must fall back:
+        // compact JSON renders it as null, join would print Infinity.
+        if (e === Infinity || e === -Infinity) { allStr = false; allPrim = false; break; }
         allStr = false;
       } else {
         allStr = false;
@@ -58,15 +103,25 @@ function cell(v) {
       // JSON [1,true] contains a comma iff len > 1, never a quote.
       return len === 1 ? '[' + v[0] + ']' : '"[' + v.join(',') + ']"';
     }
-    return esc(JSON.stringify(v));
+    try {
+      return esc(JSON.stringify(v));
+    } catch (err) {
+      if (!(err instanceof RangeError)) throw err;
+      return esc(stringifyDeep(v));
+    }
   }
   return String(v); // number / boolean, canonical form
 }
 
 function convert(text) {
+  // Tolerate a BOM and empty/whitespace-only input (empty output);
+  // both checks are O(1) on normal input, which starts with '['.
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  if (!/\S/.test(text)) return '';
   const data = JSON.parse(text);
   const rowsIn = Array.isArray(data) ? data : [data];
-  if (rowsIn.length === 0) return '';
+  // No early return for []: the header line is always emitted, so an
+  // empty array yields just "\n", like [{}] yields "\n\n".
 
   const cols = []; // column index -> dotted path
   // Dotted path -> column index. Resolves duplicate flattened keys
@@ -76,8 +131,10 @@ function convert(text) {
   // Trie node: { c: children (null-prototype map), col: index or -1,
   // path, keys/kids/kcols: cached schema of the last object seen at
   // this node, miss: schema mismatch count }
+  // path is null only at the root: an empty-string key's path is ''
+  // too, and its children are '.b' etc., not 'b'.
   const root = {
-    c: Object.create(null), col: -1, path: '',
+    c: Object.create(null), col: -1, path: null,
     keys: null, kids: null, kcols: null, miss: 0,
   };
   const rows = new Array(rowsIn.length);
@@ -100,7 +157,40 @@ function convert(text) {
   // child nodes and their column indices with no trie lookups. A node
   // whose objects keep changing shape disables its schema cache after
   // a few misses so heterogeneous inputs pay no thrash cost.
-  function walk(obj, node, row) {
+  // Iterative twin of walk() for pathologically deep nesting (the
+  // recursive walk overflows around depth 3-4k; JSON.parse itself
+  // handles far deeper). Explicit frames preserve exact DFS order,
+  // so duplicate-flattened-key last-wins semantics are unchanged.
+  // No schema cache here: deep shapes are rare and trie lookups are
+  // already O(depth).
+  function walkDeep(obj, node, row) {
+    const stack = [[obj, node, Object.keys(obj), 0]];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      const keys = frame[2];
+      if (frame[3] >= keys.length) { stack.pop(); continue; }
+      const k = keys[frame[3]++];
+      const parent = frame[1];
+      let child = parent.c[k];
+      if (child === undefined) {
+        child = {
+          c: Object.create(null), col: -1,
+          path: parent.path === null ? k : parent.path + '.' + k,
+          keys: null, kids: null, kcols: null, miss: 0,
+        };
+        parent.c[k] = child;
+      }
+      const v = frame[0][k];
+      if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+        stack.push([v, child, Object.keys(v), 0]);
+      } else {
+        row[child.col < 0 ? intern(child) : child.col] = cell(v);
+      }
+    }
+  }
+
+  function walk(obj, node, row, depth) {
+    if (depth > 512) { walkDeep(obj, node, row); return; }
     const keys = Object.keys(obj);
     const cached = node.keys;
     if (cached !== null && cached !== false && cached.length !== keys.length) {
@@ -117,7 +207,7 @@ function convert(text) {
         for (let i = 0; i < keys.length; i++) {
           const v = obj[keys[i]];
           if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-            walk(v, kids[i], row);
+            walk(v, kids[i], row, depth + 1);
           } else {
             let c = kcols[i];
             if (c < 0) {
@@ -141,7 +231,7 @@ function convert(text) {
       if (child === undefined) {
         child = {
           c: Object.create(null), col: -1,
-          path: node.path === '' ? k : node.path + '.' + k,
+          path: node.path === null ? k : node.path + '.' + k,
           keys: null, kids: null, kcols: null, miss: 0,
         };
         children[k] = child;
@@ -149,7 +239,7 @@ function convert(text) {
       if (cacheable) kids[i] = child;
       const v = obj[k];
       if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
-        walk(v, child, row);
+        walk(v, child, row, depth + 1);
       } else {
         const c = child.col < 0 ? intern(child) : child.col;
         if (cacheable) kcols[i] = c;
@@ -167,7 +257,7 @@ function convert(text) {
     const row = [];
     const item = rowsIn[r];
     if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
-      walk(item, root, row);
+      walk(item, root, row, 0);
     }
     // Non-object rows (outside the spec) become empty rows.
     rows[r] = row;
